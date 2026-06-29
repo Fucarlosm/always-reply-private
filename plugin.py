@@ -1,6 +1,7 @@
 from maibot_sdk import MaiBotPlugin, PluginConfigBase, Field, HookHandler
 from maibot_sdk.types import HookMode, HookOrder, ErrorPolicy
 from typing import List
+import time
 
 
 class PluginSection(PluginConfigBase):
@@ -34,6 +35,7 @@ class AlwaysReplyPrivatePlugin(MaiBotPlugin):
     config_model = AlwaysReplyPrivateConfig
 
     async def on_load(self) -> None:
+        self._forced_reply_by_session = {}
         self.ctx.logger.info("私聊必回复插件已加载")
 
     async def on_unload(self) -> None:
@@ -156,9 +158,78 @@ class AlwaysReplyPrivatePlugin(MaiBotPlugin):
         kwargs["message"] = message
 
         user_id = self._extract_user_id(message)
+        session_id = str(message.get("session_id") or message.get("stream_id") or "")
+        message_id = str(message.get("message_id") or "")
+        if session_id and message_id:
+            self._forced_reply_by_session[session_id] = {
+                "message_id": message_id,
+                "user_id": user_id,
+                "created_at": time.time(),
+            }
+
         self.ctx.logger.info(
             f"✓ 私聊消息设置 is_mentioned 标志: user_id={user_id}, "
             f"message_id={message.get('message_id', 'unknown')}"
+        )
+
+        return {"action": "continue", "modified_kwargs": kwargs}
+
+    @HookHandler(
+        "maisaka.planner.after_response",
+        name="force_private_reply_tool_call",
+        description="私聊必回命中时，如果 Planner 没有调用工具，则注入 reply 工具调用",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def force_private_reply_tool_call(self, **kwargs):
+        """When forced private chat gets planner text without tools, inject reply."""
+        session_id = str(kwargs.get("session_id") or "")
+        response = str(kwargs.get("response") or "").strip()
+        tool_calls = kwargs.get("tool_calls") or []
+
+        if tool_calls:
+            if session_id:
+                self._forced_reply_by_session.pop(session_id, None)
+            return {"action": "continue", "modified_kwargs": kwargs}
+
+        if not response:
+            return {"action": "continue", "modified_kwargs": kwargs}
+
+        pending = getattr(self, "_forced_reply_by_session", {}).get(session_id)
+        if not pending:
+            return {"action": "continue", "modified_kwargs": kwargs}
+
+        if time.time() - pending.get("created_at", 0) > 120:
+            self._forced_reply_by_session.pop(session_id, None)
+            return {"action": "continue", "modified_kwargs": kwargs}
+
+        msg_id = str(pending.get("message_id") or "").strip()
+        if not msg_id:
+            self._forced_reply_by_session.pop(session_id, None)
+            return {"action": "continue", "modified_kwargs": kwargs}
+
+        kwargs["tool_calls"] = [
+            {
+                "id": f"always_reply_private_{msg_id}",
+                "function": {
+                    "name": "reply",
+                    "arguments": {
+                        "msg_id": msg_id,
+                        "set_quote": False,
+                        "reply_guide": (
+                            "Planner 已经生成了以下回复意图/正文，但没有调用 reply 工具。"
+                            "请基于这段内容直接生成并发送一条自然、简短、贴合私聊上下文的回复：\n"
+                            f"{response}"
+                        ),
+                    },
+                },
+            }
+        ]
+        self._forced_reply_by_session.pop(session_id, None)
+        self.ctx.logger.info(
+            f"私聊必回兜底：Planner 未调用工具，已注入 reply 调用: "
+            f"session_id={session_id}, msg_id={msg_id}"
         )
 
         return {"action": "continue", "modified_kwargs": kwargs}
